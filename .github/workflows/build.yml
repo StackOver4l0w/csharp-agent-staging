@@ -1,0 +1,128 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # msbuild is not on PATH under `shell: powershell` — this action adds it.
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      # The runner has neither a v2.0 nor a v4.0 targeting pack (only 4.8), and
+      # retargeting to 4.8 would drop targets on older 4.x runtimes. The v2.0
+      # runtime-dir fallback also references an AMD64 mscorlib, which MSB3270-flags
+      # on the aarch64 image — the NuGet reference assemblies are arch-neutral and
+      # fix both sides the same way.
+      - name: Fetch reference assemblies (net20 + net40)
+        run: |
+          nuget install Microsoft.NetFramework.ReferenceAssemblies.net20 -Version 1.0.3 `
+            -OutputDirectory refasms -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          nuget install Microsoft.NetFramework.ReferenceAssemblies.net40 -Version 1.0.3 `
+            -OutputDirectory refasms -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # One image per (arch × CLR side) — the Assets-table rows resolve on
+      # windows + netframework2/netframework4 + i386/x86_64/aarch64, so the asset
+      # names carry the same vocabulary: csharp-agent-<side>-<arch>.dll.
+      - name: Build all six images (Release)
+        shell: powershell
+        run: |
+          $sides  = @(@('net2','v2.0'), @('net4','v4.0'))
+          $arches = @(@('i386','x86'), @('x86_64','x64'), @('aarch64','ARM64'))
+          # Plain builds land in dist\, debug flavor in dist-debug\ — the debug assets
+          # carry the SAME names as the plain ones (flavor = the release tag, not the
+          # filename), so sharing one dir would overwrite the release build.
+          New-Item -ItemType Directory -Force dist, dist-debug | Out-Null
+          foreach ($s in $sides) {
+            # Import the matching package's own targets for each side (sets
+            # TargetFrameworkRootPath + the mscorlib reference correctly).
+            $pkg = Get-ChildItem refasms -Directory -Filter "Microsoft.NetFramework.ReferenceAssemblies.$($s[0])0*" | Select-Object -First 1
+            $targets = Get-ChildItem "$($pkg.FullName)\build" -Filter '*.targets' | Select-Object -First 1
+            if (-not $targets) { Write-Error "no .targets under $($pkg.FullName)\build"; exit 1 }
+            $targets = $targets.FullName
+            foreach ($a in $arches) {
+              msbuild csharp-agent.csproj -restore `
+                -p:Configuration=Release -p:Platform=$($a[1]) -p:TargetFrameworkVersion=$($s[1]) `
+                -nologo -verbosity:minimal "-p:CustomAfterMicrosoftCommonTargets=$targets"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              Copy-Item "bin\$($a[1])\Release\csharp-agent.dll" "dist\csharp-agent-$($s[0])-$($a[0]).dll"
+              # Same image as a self-running EXE sibling: the runtime entry rides the same
+              # guarded Main the deserialization ctor calls — run it directly with
+              # H_URL in the environment (isolates transport from the JS chain).
+              # Separate OutputPath: sharing bin\$(Platform)\Release would let the exe
+              # pass's IncrementalClean delete the just-copied dll as a stale output.
+              msbuild csharp-agent.csproj `
+                -p:Configuration=Release -p:Platform=$($a[1]) -p:TargetFrameworkVersion=$($s[1]) `
+                -p:OutputType=exe "-p:OutputPath=bin\$($a[1])\Release-exe\" `
+                -nologo -verbosity:minimal "-p:CustomAfterMicrosoftCommonTargets=$targets"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              Copy-Item "bin\$($a[1])\Release-exe\csharp-agent.exe" "dist\csharp-agent-$($s[0])-$($a[0]).exe"
+              # DEBUG flavor: the #if DEBUG file-logger (src/Diag.cs) compiles
+              # in ONLY here — one line per lifecycle/inject step to
+              # csharp-agent-debug-<pid>.log next to the exe (or %TEMP% for the bytes-loaded
+              # 0x0B dll). The plain assets above have NO diagnostics compiled in at all.
+              # Separate OutputPaths again — IncrementalClean eats prior outputs in shared dirs.
+              msbuild csharp-agent.csproj `
+                -p:Configuration=Debug -p:Platform=$($a[1]) -p:TargetFrameworkVersion=$($s[1]) `
+                "-p:OutputPath=bin\$($a[1])\Debug-dist\" `
+                -nologo -verbosity:minimal "-p:CustomAfterMicrosoftCommonTargets=$targets"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              Copy-Item "bin\$($a[1])\Debug-dist\csharp-agent.dll" "dist-debug\csharp-agent-$($s[0])-$($a[0]).dll"
+              msbuild csharp-agent.csproj `
+                -p:Configuration=Debug -p:Platform=$($a[1]) -p:TargetFrameworkVersion=$($s[1]) `
+                -p:OutputType=exe "-p:OutputPath=bin\$($a[1])\Debug-dist-exe\" `
+                -nologo -verbosity:minimal "-p:CustomAfterMicrosoftCommonTargets=$targets"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              Copy-Item "bin\$($a[1])\Debug-dist-exe\csharp-agent.exe" "dist-debug\csharp-agent-$($s[0])-$($a[0]).exe"
+            }
+          }
+          Get-ChildItem dist, dist-debug
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: csharp-agent
+          path: |
+            dist/*.dll
+            dist-debug/*.dll
+          if-no-files-found: error
+
+      # Two rolling releases, recreated on every main push — the URLs the C2's
+      # Agents-table rows point at. Both carry the same asset names
+      # (csharp-agent-<side>-<arch>.{dll,exe}); the TAG is the flavor:
+      #   release  → the PLAIN build — zero diagnostics compiled in; the flavor the
+      #              CSharp-Agent rows fetch.
+      #   debug    → the MessageBox-per-step flavor, hand-debugging only
+      #              (the DEBUG-CSharp-Agent row + manual exe runs).
+      # Neither is a PRERELEASE: the panel's asset picker (AgentBinaryService.
+      # ListLatestAssetsAsync → GET /releases, FirstOrDefault) pins the release
+      # GitHub marks "Latest" FIRST in that list — so debug is created BEFORE the
+      # plain release and the plain release passes --latest, keeping "Latest"
+      # (and the pickers) on the plain flavor, never the debug one.
+      - name: Publish rolling debug (debug assets)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete debug --yes --cleanup-tag 2>$null; if ($LASTEXITCODE -ne 0) { echo "no previous debug release" }
+          $dbg = (Get-ChildItem dist-debug -File).FullName
+          gh release create debug --title debug --generate-notes $dbg
+
+      - name: Publish rolling release (plain assets)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete release --yes --cleanup-tag 2>$null; if ($LASTEXITCODE -ne 0) { echo "no previous release" }
+          $plain = (Get-ChildItem dist -File).FullName
+          gh release create release --latest --title release --generate-notes $plain
